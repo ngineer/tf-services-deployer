@@ -1,0 +1,94 @@
+# VPC Lattice Configuration for Testing
+# This configuration tests the lattice_service_map, target_groups,
+# listeners_map, authpolicy_map, and rules_map locals in vpc_lattice.tf
+
+# Test lattice service configuration
+lattice_service:
+  name: "test-service-lattice"
+  auth_type: "IAM"  # Options: NONE, IAM
+  custom_domain_name: null
+  network_identifier: "sn-008fc2651ba5f3e16"
+  
+  # Target groups configuration
+  target_groups:
+    - name: "test-service-tg"
+      type: "IP"  # Options: IP, INSTANCE, LAMBDA, ALB
+      port: 8080
+      protocol: "HTTP"
+      health_check:
+        path: "/actuator/health"
+        protocol: "HTTP"
+        port: 8080
+        interval: 30
+        timeout: 5
+        healthy_threshold: 2
+        unhealthy_threshold: 5
+      # IP-based targets (ECS service tasks)
+      ip_type: "IPV4"
+  
+  # Listener configuration
+  listeners:
+    - name: "https-listener"
+      protocol: "HTTPS"
+      port: 443
+      default_action:
+        type: "forward"
+        target_group: "test-service-tg"
+      # TLS configuration
+      alpn_policy: ["HTTP/1.1", "HTTP/2"]
+      certificate_arn: "arn:aws:acm:eu-west-2:123412341234:certificate/abcd1234"
+      
+      # Rules for path-based routing (if needed)
+      rules:
+        - name: "api-rule"
+          priority: 100
+          condition:
+            path_match:
+              prefix: "/api"
+          action:
+            type: "forward"
+            target_group: "test-service-tg"
+        - name: "health-rule"
+          priority: 200
+          condition:
+            path_match:
+              exact: "/-/health"
+          action:
+            type: "fixed-response"
+            status_code: 200
+            content_type: "application/json"
+            message_body: '{"status":"healthy"}'
+
+  # Authentication policy (when auth_type = IAM)
+  auth_policy:
+    - Effect: "Allow"
+      Principal: "arn:aws:iam::123412341234:root"
+      RequestMethods:
+        - "GET"
+        - "POST"
+      # Additional principals that can access
+      # Can include cross-account access
+      condition:
+        test: "StringLike"
+        variable: "aws:PrincipalArn"
+        values:
+          - "arn:aws:iam::123412341234:role/*"
+          - "arn:aws:iam::123412341234:role/*"
+
+# Service network association
+service_network:
+  identifier: "sn-008fc2651ba5f3e16"
+  # Optional: DNS entry
+  dns_entry:
+    service_name: "test-service"
+    zone_name: "test.saw.internal"
+
+# Cross-account access (if needed)
+cross_account_access:
+  allowed_accounts:
+    - "123412341234"
+    - "123412341234"
+  # IAM policy principals for cross-account
+  policy_principals:
+    - "arn:aws:iam::123412341234:root"
+    - "arn:aws:iam::123412341234:root"

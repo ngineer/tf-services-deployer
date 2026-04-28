@@ -1,0 +1,87 @@
+# Test Service Definition for tf-workload-service
+# This file should be uploaded to S3 at:
+# s3://<config-bucket>/example-projects/example-ns/desired/test-service.yaml
+
+# Basic service configuration
+containers:
+  - name: test-service
+    image: 123412341234.dkr.ecr.eu-west-2.amazonaws.com/example-projects/test-service:v1.0.0
+    cpu: 256
+    memory: 512
+    essential: true
+    environment:
+      - name: SERVER_PORT
+        value: "8080"
+      - name: SPRING_PROFILES_ACTIVE
+        value: "test"
+    portMappings:
+      - name: http
+        containerPort: 8080
+    metrics:
+      port: "9113"
+      path: "/metrics"
+    healthCheck:
+      commands:
+        - "CMD"
+        - "/curl"
+        - "-f"
+        - "http://localhost:8080/actuator/health"
+      interval: 30
+      timeout: 5
+      retries: 3
+      startPeriod: 60
+    readonlyRootFilesystem: true
+    # secrets:
+    #   - name: API_KEY
+    #     valueFrom: "arn:aws:ssm:eu-west-2:123412341234:parameter/test/api-key"
+
+# Network configuration
+networkMode: "awsvpc"
+requiresCompatibilities:
+  - "EC2"
+
+# Scaling configuration
+scaling:
+  initial_size: 2
+  min_size: 1
+  max_size: 4
+
+# Optional: Enable VPC Lattice ingress
+ingress:
+  enabled: true
+  port: 443
+  health_check: true
+  health_check_path: "/actuator/health"
+  allowed_consumers:
+    - workload_identity: "*"
+      workload_account: 123412341234
+      request_methods:
+        - "GET"
+        - "POST"
+        - "PUT"
+
+# Optional: MongoDB configuration
+# mongodb:
+#   enabled: true
+
+# Optional: Kafka configuration
+# kafka:
+#   enabled: true
+
+# Optional: Custom security group rules
+# sg_rules:
+#   ingress:
+#     - from_port: 8080
+#       to_port: 8080
+#       protocol: tcp
+#       cidr_blocks:
+#         - "10.0.0.0/8"
+
+# Optional: Deployment type
+# deployment_type: "job"
+
+# Optional: Volumes
+# volumes:
+#   - name: data
+#     configuredAtLaunch: false
+#     hostPath: "/data"

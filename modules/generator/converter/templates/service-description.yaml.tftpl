@@ -1,0 +1,536 @@
+metadata:
+  gitlab_namespace: ${ gitlab_namespace }
+  name: ${ service_name }
+  deployment_namespace: ${ deployment_namespace }
+  ecs_service_name: ${ deployment_namespace }_${ service_name }
+
+%{ if contains(keys(service_config), "deployment_type") && service_config.deployment_type == "job" %}
+  scheduling_strategy: JOB
+%{ endif %}
+
+taskDefinition:
+  family: ${ deployment_namespace }_${ service_name }
+  networkMode: ${ lookup(service_config, "networkMode", "awsxws") }
+  requiresCompatibilities:
+%{ for compat in lookup(service_config, "requiresCompatibilities", ["EC2"]) %}
+    - ${ compat }
+%{ endfor %}
+%{ if contains(keys(service_config), "volumes") || create_config_volume %}
+  volumes:
+%{ if contains(keys(service_config), "volumes") %}
+%{ for volume in service_config.volumes %}
+    - name: ${ volume.name}
+    configuredAtLaunch: ${ lookup(volume, "configuredAtLaunch", "false")}
+%{ endif %}
+%{ endif %}
+%{ if create_config_volume %}
+    - name: config
+    configuredAtLaunch: false
+%{ endif %}
+%{ endif %}
+  containerDefinitions:
+%{ for container in service_config.containers %}
+    - name: ${ container.name }
+      image: ${ container.image }
+      cpu: ${ lookup(container, "cpu", 256)}
+      memory: ${ lookup(container, "memory", 1024)}
+      essential: ${ lookup(container, "essential", true)}
+%{ if contains(keys(container), "healthCheck") %}
+      healthCheck:
+        command: [%{ for command in container.healthCheck.commands %}${command}%{ if !loop.last %}, %{ endif }%{ endfor %}]
+        interval: ${ lookup(container.healthCheck, "interval", 30)}
+        timeout: ${ lookup(container.healthCheck, "timeout", 5)}
+        retries: ${ lookup(container.healthCheck, "retries", 3)}
+        startPeriod: ${ lookup(container.healthCheck, "startPeriod", 0)}
+%{ endif %}
+      logConfiguration:
+        logDriver: "awslogs"
+        options:
+          awslogs-group: /saw/${ environment_data.logging.log_group_prefix }/${ environment_data.environment_name }
+          awslogs-region: "eu-west-2"
+          awslogs-stream-prefix: ecs/namespace=${ gitlab_namespace }, service=${ service_name }
+      portMappings:
+        - name: ${ container.name}-metrics
+          containerPort: ${ lookup(lookup(container, "metrics", {}), "port", "9113")}
+%{ if contains(keys(service_config), "ingress") %}
+        - name: lattice
+          containerPort: ${ lookup(lookup(service_config, "ingress", {}), "port", 80)}
+%{ endif %}
+%{ if contains(keys(container), "portMappings") %}
+%{ for portMapping in container.portMappings %}
+        - name: ${ portMapping.name }
+          containerPort: ${ portMapping.containerPort }
+%{ endfor %}
+%{ endif %}
+%{ if contains(keys(container), "environment") || contains(keys(lookup(service_config, "mongodb", {})), "enabled") %}
+      environment:
+%{ if contains(keys(lookup(service_config, "mongodb", {})), "enabled") %}
+        - name: MONGO_CONNECTION_STRING
+          value: "${mongo_connection_string}/#authSource=%24externalAuthMechanism=MONGODB-AWS"
+        - name: SPRING_DATA_MONGODB_URI
+          value: "${mongo_connection_string}/#authSource=%24externalAuthMechanism=MONGODB-AWS"
+%{ endif %}
+%{ if contains(keys(container), "environment") %}
+%{ for env in lookup(container, "environment") %}
+        - name: ${ env.name }
+          value: "${testingEnv.value}"
+%{ endfor %}
+%{ endif %}
+%{ endif %}
+      readonlyRootFilesystem: ${ lookup(container, "readonlyRootFilesystem", true) }
+%{ if contains(keys(container), "parameters") %}
+      secrets:
+%{ for parameter in container.parameters %}
+        - name: ${ parameter.name }
+          valueFrom: ${ parameter.valueFrom }
+%{ endfor %}
+%{ endif %}
+%{ if contains(keys(container), "entrypoint") %}
+      entrypoint:
+%{ for cmd in container.entrypoint %}
+        - ${ cmd }
+%{ endfor %}
+%{ endif %}
+%{ if contains(keys(container), "command") %}
+      command:
+%{ for cmd in container.command %}
+        - ${ cmd }
+%{ endfor %}
+%{ endif %}
+%{ if contains(keys(container), "mountPoints") || contains(keys(container), "secrets") || lookup(lookup(service_config, "kafka", {}), "enabled", false) %}
+      mountPoints:
+%{~ if contains(keys(container), "mountPoints")}
+%{ for mountPoint in container.mountPoints %}
+        - containerPath: ${ mountPoint.containerPath }
+          readOnly: ${ lookup(mountPoint, "readOnly", false) }
+          sourceVolume: ${ mountPoint.sourceVolume }
+%{ endfor }
+%{ endif }
+%{ if contains(keys(container), "secrets") || lookup(lookup(service_config, "kafka", {}), "enabled", false) %}
+        - containerPath: /srv/etc/tmp
+          readOnly: true
+          sourceVolume: secrets
+%{ endif %}
+%{ if create_config_volume }
+%{ for name, dirs in config_hashes ~}
+%{~ if name == container.name}
+        - containerPath: /mnt/config
+          readOnly: true
+          sourceVolume: config
+%{ endif %}
+%{~ endfor }
+%{ endif %}
+%{~ endif }
+      dockerLabels:
+        "ECS_PROMETHEUS_EXPORTER_PORT": "${ lookup(lookup(container, "metrics", {}), "port", "9113") }"
+        "ECS_PROMETHEUS_METRICS_PATH": "${ lookup(lookup(container, "metrics", {}), "path", "/metrics") }"
+%{ if contains(keys(service_config), "mongodb") }
+        "MONGODB_ENABLED": "${ lookup(lookup(service_config, "mongodb", {}), "enabled", false) }"
+%{ endif %}
+%{ if contains(keys(container), "dockerLabels") }
+%{ for dockerLabel_key, dockerLabel_value in container.dockerLabels }
+        ${ dockerLabel_key }: ${ dockerLabel_value }
+%{ endfor %}
+%{ endif %}
+%{~ if contains(keys(container), "dependsOn") || contains(keys(container), "secrets") || lookup(lookup(service_config, "kafka", {}), "enabled", false) || create_config_volume }
+      dependsOn:
+%{~ if contains(keys(container), "dependsOn") }
+%{ for dependency in container.dependsOn }
+        - containerName: ${ dependency.containerName }
+          condition: ${ dependency.condition }
+%{ endfor %}
+%{ endif %}
+%{ if contains(keys(service_config), "secrets") || lookup(lookup(service_config, "kafka", {}), "enabled", false) }
+        - containerName: secrets-sidecar
+          condition: HEALTHY
+%{~ endif }
+%{~ if create_config_volume}
+        - containerName: files-init-container
+          condition: COMPLETE
+%{~ endif }
+%{~ endif }
+%{~ if contains(keys(container), "secrets") || lookup(lookup(service_config, "kafka", {}), "enabled", false)}
+        - name: secrets-sidecar
+          image: 123412341234.dkr.ecr.eu-west-2.amazonaws.com/${ try(container.secrets-sidecar.cap_path, "dpw/saw/nonprog/secrets/docker-secrets") }@sha256:12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+          cpu: 256
+          memory: 1024
+          essential: false
+          environment:
+            %{~ if contains(keys(container), "secrets")}
+            - name: TARGET_SECRET_PATHS
+              value: ${ for secret in container.secrets } ${ secret },${ endfor }
+            %{~ endif }
+            - name: MICROSERVICE_NAME
+              value: ${ service_name }
+            - name: NAMESPACE
+              value: ${ gitlab_namespace }
+            - name: ENVIRONMENT
+              value: ${ secrets.environment }
+            - name: DESTINATION_SECRET_PATH
+              value: /srv/etc/tmp
+            - name: START_HEALTH_ENDPOINT
+              value: "true"
+            - name: RUN_AS_SERVICE
+              value: "true"
+            %{ if lookup(lookup(service_config, "kafka", {}), "enabled", false) }
+            - name: CERTIFICATES
+              value: '[{"common-name":"${ service_name }${ triprefix(deployment_namespace, gitlab_namespace) }-${ lower(service_config.sub_group) }.${ secrets_environment }.saw.marscloud.uk","ttl": "7d"}]'
+            %{ endif %}
+          logConfiguration:
+            logDriver: "awslogs"
+            options:
+              awslogs-group: /saw/${ environment_data.logging.log_group_prefix }/${ environment_data.environment_name }
+              awslogs-region: "eu-west-2"
+              awslogs-stream-prefix: ecs/namespace=${ gitlab_namespace },service=${ service_name }
+          mountPoints:
+            - containerPath: /srv/etc/tmp
+              sourceVolume: secrets
+              readOnly: false
+          healthCheck:
+            command:
+              - "CMD"
+              - "/home/nonroot/.local/bin/healthcheck"
+            interval: 10
+            timeout: 5
+            retries: 10
+
+%{ endif %}
+%{~ if create_config_volume %}
+    - name: files-init-container
+      image: 123412341234.dkr.ecr.eu-west-2.amazonaws.com/dmp/u/cfs/base-images/alpine:alpine-latest
+      cpu: 256
+      memory: 1024
+      essential: false
+      command:
+        - /bin/sh
+        - -c
+        - >-
+          echo "config setup starting"
+%{ for container in config_hashes }
+%{ for map in container }
+          && touch /mnt/config/${ map.file }
+          && echo "/mnt/config/${ map.file } created"
+          && echo "${ map.content }" | base64 -d > /mnt/config/${ map.file }
+          && echo "content added to file /mnt/config/${ map.file }"
+          && echo "--"
+%{ endfor }
+%{~ endfor }
+          && sleep 1
+          && echo "config setup complete"
+      logConfiguration:
+        logDriver: "awslogs"
+        options:
+          awslogs-group: /saw/${ environment_data.logging.log_group_prefix }/${ environment_data.environment_name }
+          awslogs-region: "eu-west-2"
+          awslogs-stream-prefix: ecs/namespace=${ gitlab_namespace },service=${ service_name }
+      mountPoints:
+        - containerPath: /mnt/config
+          readOnly: false
+          sourceVolume: config
+%{ endif %}
+%{~ if contains(keys(service_config), "ingress")}
+    - name: nginx-config-init-container
+      image: 123412341234.dkr.ecr.eu-west-2.amazonaws.com/mars/ucfs/base-iamges/alpine:alpine-latest 
+      cpu: 256
+      memory: 1024
+      essential: false
+      logConfiguration:
+        logDriver: "awslogs"
+        options:
+          awslogs-group: /saw/${ environment_data.logging.log_group_prefix }/${ environment_data.environment_name }
+          awslogs-region: "eu-west-2"
+          awslogs-stream-prefix: ecs/namespace=${ gitlab_namespace },service=${ service_name }
+      mountPoints:
+        - containerPath: /mnt/config
+          sourceVolume: config
+          readOnly: false
+      command:
+        - /bin/sh 
+        - -c 
+        - |
+          echo "nginx config setup starting"
+          cat > /mnt/config/config.conf << 'EOF'
+          worker_processes auto;
+
+          error_log /var/log/nginx/error.log notice;
+          pid       /var/run/nginx.pid;
+
+          events {
+              worker_connections  1024;
+          }
+
+          http {
+            server {
+              listen              443 ssl;
+              ssl_certificate     /srv/etc/tmp/${service_name}/pki/cert.pem;
+              ssl_certificate_key /srv/etc/tmp/${service_name}/pki/key.pem;
+              ssl_protocol        TLSv1.3;
+              ssl_ciphers         HIGH:!aNULL:!MD5;
+
+              location / {
+                proxy_pass http://localhost:${application_container_port}/;
+              }
+            }
+          }
+          EOF 
+          echo "nginx config written"
+%{~ endif }
+%{~ if contains(keys(service_config), "ingress")}
+    - name: ingress-tls-termination
+      image: 123412341234.dkr.ecr.eu-west-2.amazonaws.com/mars/saw/nonprod/application-hosting/img-nginx-tester:1.4.0
+      cpu: 256
+      memory: 256
+      essential: true
+      readonlyRootFilesystem: false
+      command: [
+        "/bin/sh",
+        "-c", 
+        "/mnt/config/config.conf",
+        "-e",
+        "/dev/stderr",
+        "-g",
+        "daemon off;"
+      ]
+      logConfiguration:
+        logDriver: "awslogs"
+        options:
+          awslogs-group: /saw/${ environment_data.logging.log_group_prefix }/${ environment_data.environment_name }
+          awslogs-region: "eu-west-2"
+          awslogs-stream-prefix: ecs/namespace=${ gitlab_namespace },service=${ service_name }
+      mountPoints:
+        - containerPath: /mnt/config
+          sourceVolume: config
+          readOnly: false
+      portMappings:
+        - name: ingress-tls-termination
+          containerPort: 443
+      dependsOn:
+        - containerName: nginx-config-init-container 
+          condition: START
+%{~ endif }
+%{~ if contains(keys(container), "egress")}
+    - name: iptables-init-container
+      image: 123412341234.dkr.ecr.eu-west-2.amazonaws.com/mars/saw/nonprod/application-hosting/img-ip-tables:1.0.0
+      cpu: 256
+      memory: 256
+      essential: false
+      command:
+        - /bin/sh
+        - -c 
+        - iptables -t nat -N EGRESS_PROXY; iptables -t nat -A OUTPUT -p tcp -d 169.254.171.0/24 -j EGRESS_PROXY;iptables -t nat -A EGRESS_PROXY -m owner --uid-owner 1337 -j RETURN; iptables -t nat -A EGRESS_PROXY -p tcp -j REDIRECT --to-ports 8081; iptables -t nat -L EGRESS_PROXY; sleep 10; iptables -t nat -L -n -v; sleep 10; echo "iptables init container complete"; exit
+      logConfiguration:
+        logDriver: "awslogs"
+        options:
+          awslogs-group: /saw/${ environment_data.logging.log_group_prefix }/${ environment_data.environment_name }
+          awslogs-region: "eu-west-2"
+          awslogs-stream-prefix: ecs/namespace=${ gitlab_namespace },service=${ service_name }
+      linuxParameters:
+        capabilities:
+          add: [ "NET_ADMIN", "NET_RAW" ]
+    - name: sigv4-sidecar
+      image: 123412341234.dkr.ecr.eu-west-2.amazonaws.com/mars/saw/nonprod/application-hosting/img-sigv4-proxy:1.0.0
+      cpu: 256
+      memory: 256
+      essential: false 
+      user: "1337"
+      command: 
+        - --upstream-url-scheme
+        - HTTP 
+        - --name 
+        - vpc-lattice-svcs 
+        - --region
+        - eu-west-2 
+        - --unsigned-payload
+        - --log-failed-requests
+        - --verbose 
+        - --port 
+        - localhost:8081
+      portMappings:
+        - name: sigv4-sidecar-proxy 
+          containerPort: 8081
+      dependsOn:
+        - containerName: iptables-init-container 
+          condition: START 
+      logConfiguration:
+        logDriver: "awslogs"
+        options:
+          awslogs-group: /saw/${ environment_data.logging.log_group_prefix }/${ environment_data.environment_name }
+          awslogs-region: "eu-west-2"
+          awslogs-stream-prefix: ecs/namespace=${ gitlab_namespace },service=${ service_name }
+%{~ endif }
+
+%{~ if contains(keys(container), "secrets") || lookup(lookup(service_config, "kafka", {}), "enabled", false)}
+  secrets-volume:
+    - name: secrets
+      configuredAtLaunch: false
+%{~ endif }
+%{~ endfor }
+
+scaling:
+  initial_size: ${lookup(lookup(service_config, "scaling", {}), "initial_size", 1)}
+  min_size: ${lookup(lookup(service_config, "scaling", {}), "min_size", 1)}
+  max_size: ${lookup(lookup(service_config, "scaling", {}), "max_size", 3)}
+
+%{~ if contains(keys(service_config), "lb_config") }
+load_balancer:
+  target_group_arn: ${lookup(alb_config, "target_group_arn", "")}
+  container_name: ${service_config.containers[0].name}
+  container_port: ${tonumber(service_config.lb_config.port)}
+%{~ endif }
+
+network_config:
+  vpc_id: "${environment_data.vpc.id}"
+  cluster_sg: "${environment_data.ecs_clusters.default.shared_security_group_id}
+  subnet_ids: [ "${ join("\", \"", subnet_ids) }" ]
+  route53_zone_id: "${environment_data.route53_zone_id}"
+
+%{~ if create_security_group_rules }
+sg_rules:
+%{ if contains(keys(service_config), "ingress") }
+  lattice:
+    type: "ingress"
+    from_port: ${lookup(lookup(service_config, "ingress", {}), "port", 80)}
+    to_port: ${lookup(lookup(service_config, "ingress", {}), "port", 80)}
+    protocol: "tcp"
+    cidr_block: [ "${ join( "\", \"", cidr_blocks) }" ]
+%{~ endif }
+%{~ if contains(keys(service_config), "sg_rules") }
+%{~ for name, rule in service_config.sg_rules }
+  ${name}:
+    type: ${rule.type}
+    from_port: ${rule.from_port}
+    to_port: ${rule.to_port}
+    protocol: ${rule.protocol}
+    %{~ if contains(keys(rule), "cidr_blocks) }
+    cidr_block: [ "${ join( "\", \"", cidr_blocks) }" ]
+    %{~ endif }
+    %{~ if contains(keys(rule), "prefix_list_ids") }
+    prefix_list_ids: [ "${ join( "\", \"", rule.prefix_list_ids ) }" ]
+    %{~ endif }
+    %{~ if contains(keys(rule), "source_security_group_id") }
+    source_security_group_id: ${rule.source_security_group_id}
+    %{~ endif }
+%{~ endfor }
+%{~ endif }
+%{~ endif }
+
+%{~ if lookup(lookup(service_config, "ingress", {}), "enabled", false)}
+lattice_service:
+  port_name: ${lookup(lookup(service_config, "ingress", {}), "port_name", "lattice")}
+  name: ${ lattice_name }
+  network_identifier: "${environment_data.lattice.service_network_identifier}"
+  custom_domain_name: "${ service_name }${ trimprefix(deployment_namespace, gitlab_namespace) }-${ lower(service_config.sub_group) }.${ sercrets_environment }.saw.marscloud.uk"
+  cluster_sg: "${environment_data.ecs_clusters.default.shared_security_group_id}"
+  auth_type: "AWS_IAM"
+%{~ if contains(keys(lookup(service_config, "ingress", {})), "allowd_consumers") }
+  auth_policy:
+%{~ for allowd_consumer in service_config.ingress.allowd_consumers }
+    - Effect: Allow 
+      RequestMethods: ${jsonencode(allowd_consumer.request_method)}
+      principal: "arn:aws:iam::${allowd_consumer.workload_account}:role/${allowd_consumer.workload_identity}"
+%{~ endfor }
+%{~ endif }
+  listeners:
+%{~ if contains(keys(lookup(service_config, "ingress", {})), "listeners") }
+%{~ for listener in service_config.ingress.listeners }
+    - name: ${listeners.name}
+      port: ${lookup(listener, "port", 80)}
+      protocol: ${listener.protocol}
+      default_action_fixedresponse:
+        status_code ${lookup(lookup(listener, "default_action", {}), "status_code", 404)}
+%{~ if contains(keys(listener), "rules") }
+      rules:
+%{~ for rule in listener.rules }
+        - priority: ${rule.priority}
+          path_match:
+            prefix: ${lookup(lookup(rule, "path_match", {}), "prefix", "/")}
+          action:
+%{~ if try(rule.action == "forward", true) }
+            forward:
+              target_groups:
+                - targetGroupIdentifier: ${ lattice_name }-tg 
+                  weight: 100
+%{~ endif }
+%{~ if try(rule.actioin == "fixed_response", true) }
+            fixed_response:
+              status_code: ${rule.action.fixed_response.status_code}
+%{~ endif }
+%{~ endfor }
+%{~ endif }
+%{~ endfor }
+%{~ else }
+    - name: httplistener
+      port: 80
+      protocol: HTTP
+      default_action_fixedresponse:
+        status_code: 404
+      rules:
+        - priority: 20
+          path_match:
+            prefix: /
+          action:
+            forward:
+              target_groups:
+                - targetGroupIdentifier: ${ lattice_name }-tg 
+                  weight: 100
+            fixed_response:
+              status_code: 404
+%{~ endif }
+  target_groups:
+    - type: IP 
+      config:
+        port: ${lookup(lookup(service_config, "ingress", {}), "port", 80)}
+        protocol: HTTP
+        vpc_identifier: "${environment_data.vpc_id}"
+        ip_address_type: IPV4
+        protocol_version: HTTP1
+      health_check:
+        enabled: ${lookup(lookup(service_config, "ingress", {}), "health_check", false)}
+        health_check_interval_seconds: 20
+        health_check_timeout_seconds: 10
+        healthy_threshold_count: 7
+        unhealthy_threshold_count: 3
+        matcher: 200-299
+        path: ${lookup(lookup(service_config, "ingress", {}), "health_check_path", "/")}
+        port: ${lookup(lookup(service_config, "ingress", {}), "port", 80)}
+        protocol: HTTP
+        protocol_version: HTTP1
+      targets: {}
+%{~ endif }
+
+%{~ if contains(keys(service_config), "additional_iam_policies")}
+additional_iam_policies:
+%{~ if contains(keys(service_config.additional_iam_policies), "custom_policy")}
+  custom_policy:
+%{~ for statement in service_config.additional_iam_policies.custom_policy}
+    - actions:
+%{~ for action in statement.actions}
+      - ${action}
+%{~ endfor }
+      resources:
+%{~ for resource in statement.resources}
+      - ${resource}
+%{~ endfor }
+%{~ if contains(keys(statement), "conditions")}
+      conditions:
+%{~ for single_condition in statement.conditions }
+        - test: ${single_condition.test}
+          variable: ${single_condition.variable}
+          values:
+          %{~ for value in single_condition.value}
+          - ${value}
+          %{~ endfor }
+%{~ endfor }
+%{~ endif }
+%{~ endfor }
+%{~ endif }
+%{~ if contains(keys(service_config.additional_iam_policies), "aws_policies")}
+  aws_policies:
+%{~ for single_policy in service_config.additional_iam_policies.aws_policies}
+    - ${single_policy}
+%{~ endfor }
+%{~ endif }
+%{~ if contains(keys(service_config.additional_iam_policies), "custom_permissions_boundary")}
+  custom_permissions_boundary: ${service_config.additional_iam_policies.custom_permissions_boundary}
+%{~ endif }
+%{~ endif}
